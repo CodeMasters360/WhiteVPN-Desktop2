@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version override (Leave empty to use upstream tag/version)"
+        description: "Release version override (Leave empty to use upstream version)"
         required: false
         type: string
   push:
@@ -94,26 +94,27 @@ jobs:
             git checkout -f upstream/main -- .
           }
 
-      - name: Resolve desktop version
+      - name: Resolve clean desktop version
         id: desktop-version
         shell: bash
         env:
           INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          version="$INPUT_VERSION"
-          if [ -z "$version" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
+          raw_version="$INPUT_VERSION"
+          if [ -z "$raw_version" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+            raw_version="${GITHUB_REF_NAME}"
           fi
-          if [ -z "$version" ]; then
-            # Try to grab the latest upstream git tag
-            latest_tag="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
-            version="${latest_tag#v}"
+          if [ -z "$raw_version" ]; then
+            raw_version="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
           fi
-          if [ -z "$version" ]; then
-            version="1.0.24"
+          # Extract ONLY the numeric semver (e.g. 1.0.24) and strip away timestamps/suffixes
+          clean_version="$(echo "$raw_version" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+          if [ -z "$clean_version" ]; then
+            clean_version="1.0.24"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved Clean Version: $clean_version"
+          echo "version=$clean_version" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -255,25 +256,25 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve desktop version
+      - name: Resolve clean desktop version
         id: desktop-version
         shell: bash
         env:
           INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          version="$INPUT_VERSION"
-          if [ -z "$version" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
+          raw_version="$INPUT_VERSION"
+          if [ -z "$raw_version" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+            raw_version="${GITHUB_REF_NAME}"
           fi
-          if [ -z "$version" ]; then
-            latest_tag="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
-            version="${latest_tag#v}"
+          if [ -z "$raw_version" ]; then
+            raw_version="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
           fi
-          if [ -z "$version" ]; then
-            version="1.0.24"
+          clean_version="$(echo "$raw_version" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+          if [ -z "$clean_version" ]; then
+            clean_version="1.0.24"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=$clean_version" >> "$GITHUB_OUTPUT"
 
       - name: Download the built application
         uses: actions/download-artifact@v4
@@ -326,34 +327,48 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Determine dynamic release tag
+      - name: Determine unique dynamic release tag
         id: release_info
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          latest_tag="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
-          base_version="${latest_tag#v}"
-          if [ -z "$base_version" ]; then
-            base_version="1.0.24"
+          raw_version="$INPUT_VERSION"
+          if [ -z "$raw_version" ]; then
+            raw_version="$(git describe --tags --abbrev=0 2>/dev/null || echo '')"
           fi
-          timestamp="$(date +'%Y%m%d%H%M')"
-          tag_name="v${base_version}-${timestamp}"
           
+          # Extract only pure SemVer (e.g. 1.0.24)
+          clean_version="$(echo "$raw_version" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+          if [ -z "$clean_version" ]; then
+            clean_version="1.0.24"
+          fi
+          
+          # Unique timestamp prevents chaining and collision
+          timestamp="$(date +'%Y%m%d%H%M%S')"
+          tag_name="v${clean_version}-${timestamp}"
+          
+          echo "Generated Tag: $tag_name"
+          echo "Base Version: $clean_version"
           echo "tag_name=$tag_name" >> "$GITHUB_OUTPUT"
-          echo "base_version=$base_version" >> "$GITHUB_OUTPUT"
+          echo "base_version=$clean_version" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to GitHub Release
+      - name: Force Create GitHub Release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.release_info.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
           name: "WhiteVPN Desktop v${{ steps.release_info.outputs.base_version }} (Build ${{ steps.release_info.outputs.tag_name }})"
           body: |
             ### Automated WhiteVPN Desktop Release
-            - **Synced from Upstream:** `https://github.com/WhiteDNS/WhiteVPN-Desktop`
-            - **Generated Date:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-            - Includes binaries for Windows (EXE + MSI), macOS (.app Zip), and Linux (DEB, RPM, AppImage).
+            - **Upstream Source:** `https://github.com/WhiteDNS/WhiteVPN-Desktop`
+            - **Base Version:** `${{ steps.release_info.outputs.base_version }}`
+            - **Build Timestamp:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+            - **Binaries:** Includes Windows (EXE + MSI), macOS (.app Zip), and Linux (DEB, RPM, AppImage).
           draft: false
           prerelease: false
+          make_latest: true
           files: release-assets/*
