@@ -1,388 +1,75 @@
-name: WhiteVPN Desktop Release Builds
+name: Desktop Release Builds
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version override (Leave empty to use upstream version)"
+        description: "Desktop release version (e.g. 1.4.11 or desktop-v1.4.11). Leave blank for auto-detecting latest upstream release."
         required: false
         type: string
-      publish_release:
-        description: "Publish the verified packages to GitHub Releases"
+      prerelease:
+        description: "Force publish as prerelease"
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: read
-
-concurrency:
-  group: desktop-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  contents: write
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  plan:
-    name: Sync upstream and resolve version
-    runs-on: ubuntu-latest
-    outputs:
-      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
-      version: ${{ steps.resolve.outputs.version }}
-      tag: ${{ steps.resolve.outputs.tag }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - id: resolve
-        shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags || true
-          git fetch upstream main || true
-
-          upstream_sha="$(git rev-parse upstream/main)"
-
-          raw_version="$INPUT_VERSION"
-          if [ -z "$raw_version" ]; then
-            raw_version="$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || echo '')"
-          fi
-
-          # Extract only numeric semver (e.g. 1.0.27) and strip timestamps/suffixes
-          clean_version="$(echo "$raw_version" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
-          if [ -z "$clean_version" ]; then
-            clean_version="1.0.24"
-          fi
-
-          # Unique timestamp prevents release tag collisions
-          timestamp="$(date -u +'%Y%m%d%H%M%S')"
-          tag="v${clean_version}-${timestamp}"
-
-          echo "Upstream SHA: $upstream_sha"
-          echo "Resolved Clean Version: $clean_version"
-          echo "Generated Release Tag: $tag"
-
-          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
-          echo "version=$clean_version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-  go:
-    name: Go (${{ matrix.os }})
-    needs: plan
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: "1.26.5"
-          cache-dependency-path: desktop/go.sum
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
-
-      # Placeholder for embedded frontend/dist so Go build and tests can run
-      - name: Placeholder for the embedded frontend
-        working-directory: desktop
-        shell: bash
-        run: |
-          mkdir -p frontend/dist
-          echo '<!doctype html><title>ci placeholder</title>' > frontend/dist/index.html
-
-      - name: Build
-        working-directory: desktop
-        run: go build ./...
-
-      - name: Vet
-        working-directory: desktop
-        run: go vet ./internal/... .
-
-      - name: Test
-        working-directory: desktop
-        run: go test ${{ runner.os == 'Linux' && '-race' || '' }} ./internal/... .
-
-      - name: Ask a real Mac about its proxy settings
-        if: runner.os == 'macOS'
-        working-directory: desktop
-        env:
-          WHITEVPN_SYSPROXY_INTEGRATION: "1"
-        run: go test -v -run OnARealMac ./internal/sysproxy/
-
-  cross-compile:
-    name: Cross-compile
-    needs: plan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: "1.26.5"
-          cache-dependency-path: desktop/go.sum
-
-      # Verify platform-specific packages compile for all target OSes (amd64 only)
-      - name: Build the platform packages for amd64 targets
-        working-directory: desktop
-        run: |
-          set -euo pipefail
-          for target in windows/amd64 linux/amd64 darwin/amd64; do
-            echo "==> $target"
-            GOOS="${target%/*}" GOARCH="${target#*/}" go build ./internal/...
-          done
-
-  engine:
-    name: Engine
-    needs: plan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: "1.26.5"
-          cache-dependency-path: desktop/go.sum
-
-      - name: Cache the engine sources and binary
-        uses: actions/cache@v4
-        with:
-          path: |
-            desktop/third_party/flclash-whitevpn
-            desktop/cores
-          key: engine-${{ runner.os }}-${{ hashFiles('desktop/scripts/setup-mihomo-core.sh', 'desktop/scripts/build-mihomo-core.sh', 'desktop/scripts/mihomo-pins.sh', 'desktop/scripts/prepare-mihomo-amneziawg.sh', 'desktop/native/engines/mihomo-amneziawg-v3.patch') }}
-
-      - name: Build the engine
-        working-directory: desktop
-        run: make mihomo-core TARGET_GOOS=linux TARGET_GOARCH=amd64
-
-      - name: Report what was built
-        working-directory: desktop
-        run: |
-          set -euo pipefail
-          ls -l cores/
-          ./cores/mihomo-linux-amd64 -v || true
-
-      - name: Test against the real engine
-        working-directory: desktop
-        run: go test -v ./internal/engine/
-
-      - name: Ask a real Linux machine whether the tunnel comes up
-        working-directory: desktop
-        env:
-          WHITEVPN_TUN_INTEGRATION: "1"
-        run: |
-          go test -c -o /tmp/whitevpn-tun-integration ./internal/engine/
-          cd internal/engine
-          sudo --preserve-env=WHITEVPN_TUN_INTEGRATION /tmp/whitevpn-tun-integration -test.v -test.run OnARealLinuxMachine
-
-  frontend:
-    name: Frontend
-    needs: plan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: desktop/frontend/package-lock.json
-
-      - name: Install
-        working-directory: desktop/frontend
-        run: npm ci
-
-      - name: Type check
-        working-directory: desktop/frontend
-        run: npx tsc --noEmit
-
-      - name: Build
-        working-directory: desktop/frontend
-        run: npm run build
-
-  secrets:
-    name: No secrets in source
-    needs: plan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - name: The catalogue credentials must come from the build, not the source
-        run: |
-          set -euo pipefail
-          if grep -rnE 'whiteDNSVPNSubscription(Key|URL)[[:space:]]*=[[:space:]]*"[^"]+"' desktop \
-              --include='*.go' --exclude='*_test.go'; then
-            echo "::error::A catalogue URL or key is hard-coded above. They are injected at link time; see desktop/Makefile."
-            exit 1
-          fi
-          echo "clean"
-
   build:
-    needs: [plan, go, cross-compile, engine, frontend, secrets]
     name: ${{ matrix.artifact }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - artifact: whitevpn-desktop-macos-amd64
-            os: macos-15-intel
-            kind: macos
-            platform: darwin/amd64
-            arch: amd64
-          - artifact: whitevpn-desktop-windows-x64
-            os: macos-15-intel
+          # Windows Targets
+          - artifact: whitedns-desktop-windows-x64
+            os: macos-latest
             kind: windows
             platform: windows/amd64
             arch: amd64
-          - artifact: whitevpn-desktop-linux-amd64
-            os: ubuntu-24.04
-            kind: linux
-            platform: linux/amd64
-            arch: amd64
-            webkit: "4.1"
-            linux_tags: webkit2_41
-            package_formats: deb,rpm,appimage
-          - artifact: whitevpn-desktop-linux-amd64-webkit40
-            os: ubuntu-22.04
-            kind: linux
-            platform: linux/amd64
-            arch: amd64
-            webkit: "4.0"
-            linux_tags: ""
-            package_formats: deb,rpm
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout repository
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          repository: WhiteDNS/WhiteDNS-Desktop
           submodules: recursive
+          fetch-depth: 0
 
-      - name: Sync latest changes from upstream repository
+      - name: Resolve desktop version
+        id: desktop-version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-          git submodule update --init --recursive
+          version="$(python3 desktop/scripts/app-version.py --version "$INPUT_VERSION" --ref "${GITHUB_REF_NAME:-main}")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "VITE_APP_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.26.5"
+          go-version: "1.26.9"
           cache: true
           cache-dependency-path: |
             desktop/go.sum
+            MasterDnsVPN/go.sum
+            CottenDNS/go.sum
+            Soar/go.sum
 
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: desktop/frontend/package-lock.json
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          if [ "${{ matrix.webkit }}" = "4.1" ]; then
-            sudo apt-get install -y build-essential curl file pkg-config rpm libgtk-3-dev libwebkit2gtk-4.1-dev
-          else
-            sudo apt-get install -y build-essential curl file pkg-config rpm libgtk-3-dev libwebkit2gtk-4.0-dev
-          fi
-          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
 
       - name: Install frontend dependencies
         run: npm ci --prefix desktop/frontend
@@ -393,238 +80,151 @@ jobs:
           WAILS_VERSION="$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
           go install "github.com/wailsapp/wails/v2/cmd/wails@${WAILS_VERSION}"
 
+      - name: Build frontend and test desktop integration
+        run: |
+          npm run build --prefix desktop/frontend
+          go -C desktop test ./... -count=1 -timeout=180s
+
+      - name: Test Soar wrapper and transport compatibility
+        run: |
+          go -C Soar test ./... -count=1 -timeout=120s
+          go -C Soar/third_party/soar test ./... -count=1 -timeout=180s
+
       - name: Build package
         shell: bash
-        env:
-          WHITEVPN_CATALOGUE_URL: ${{ secrets.WHITEVPN_CATALOGUE_URL }}
-          WHITEVPN_CATALOGUE_KEY: ${{ secrets.WHITEVPN_CATALOGUE_KEY }}
-          WHITEVPN_PRIVATE_CATALOGUE_URL: ${{ secrets.WHITEVPN_PRIVATE_CATALOGUE_URL }}
         run: |
           set -euo pipefail
-          case "${{ matrix.kind }}" in
-            macos)
-              make -C desktop VERSION="${{ needs.plan.outputs.version }}" package-mac MACOS_PLATFORMS="${{ matrix.platform }}" MACOS_CLIENT_ARCH="${{ matrix.arch }}"
-              ;;
-            windows)
-              make -C desktop VERSION="${{ needs.plan.outputs.version }}" package-windows WINDOWS_PLATFORMS="${{ matrix.platform }}" WINDOWS_CLIENT_ARCH="${{ matrix.arch }}"
-              ;;
-            linux)
-              make -C desktop VERSION="${{ needs.plan.outputs.version }}" package-linux LINUX_PLATFORMS="${{ matrix.platform }}" LINUX_CLIENT_ARCH="${{ matrix.arch }}" LINUX_GO_TAGS="${{ matrix.linux_tags }}"
-              ;;
-          esac
-          make -C desktop VERSION="${{ needs.plan.outputs.version }}" stage-artifacts PLATFORM="${{ matrix.artifact }}"
+          make -C desktop VERSION="${{ steps.desktop-version.outputs.version }}" package-windows WINDOWS_PLATFORMS="${{ matrix.platform }}" WINDOWS_CLIENT_ARCH="${{ matrix.arch }}"
+          make -C desktop VERSION="${{ steps.desktop-version.outputs.version }}" stage-artifacts PLATFORM="${{ matrix.artifact }}"
+
+      - name: Verify embedded Soar engine
+        run: python3 desktop/scripts/verify-soar-package.py "windows" "${{ matrix.arch }}"
+
+      - name: Verify embedded CottenDNS engine
+        run: python3 desktop/scripts/verify-cottendns-package.py "windows" "${{ matrix.arch }}"
 
       - name: Archive package
         id: archive
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
           source_dir="desktop/build/releases/${{ matrix.artifact }}"
-          desktop_version="${{ needs.plan.outputs.version }}"
+          desktop_version="${{ steps.desktop-version.outputs.version }}"
           asset_platform="${{ matrix.artifact }}"
-          asset_platform="${asset_platform#whitevpn-desktop-}"
-          paths=""
-          case "${{ matrix.kind }}" in
-            macos)
-              archive="desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.zip"
-              (cd "$source_dir" && ditto -c -k --sequesterRsrc --keepParent "WhiteVPN Desktop.app" "../$(basename "$archive")")
-              paths="$archive"
-              ;;
-            windows)
-              archive="desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.zip"
-              (cd "$source_dir" && zip -qry "../$(basename "$archive")" .)
-              paths="$archive"
-              ;;
-            linux)
-              archive="desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.tar.gz"
-              tar -czf "$archive" -C "$source_dir" .
-              package_formats="${{ matrix.package_formats }}"
-              if [ -z "$package_formats" ]; then
-                package_formats="deb,rpm"
-              fi
-              APP_NAME="WhiteVPN Desktop" \
-                VERSION="$desktop_version" \
-                PACKAGE_SOURCE_DIR="build/releases/${{ matrix.artifact }}" \
-                PACKAGE_OUTPUT_DIR="build/releases" \
-                LINUX_ARCH="${{ matrix.arch }}" \
-                LINUX_WEBKIT="${{ matrix.webkit }}" \
-                LINUX_ASSET_SUFFIX="$asset_platform" \
-                LINUX_PACKAGE_FORMATS="$package_formats" \
-                desktop/scripts/package-linux-dist.sh
-              paths="$archive"
-              for package in desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.deb desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.rpm; do
-                paths="${paths}"$'\n'"$package"
-              done
-              rpm_package="desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.rpm"
-              if rpm -qpR "$rpm_package" | grep -E '^webkit2gtk4\.[01]($|[[:space:]])'; then
-                echo "RPM contains a hard-coded WebKitGTK package dependency" >&2
-                exit 1
-              fi
-              if [[ ",$package_formats," == *",appimage,"* ]]; then
-                appimage="desktop/build/releases/WhiteVPN-Desktop-${desktop_version}-${asset_platform}.AppImage"
-                test -x "$appimage"
-                paths="${paths}"$'\n'"$appimage"
-              fi
-              ;;
-          esac
+          asset_platform="${asset_platform#whitedns-desktop-}"
+          archive="desktop/build/releases/WhiteDNS-Desktop-${desktop_version}-${asset_platform}.zip"
+          (cd "$source_dir" && zip -qry "../$(basename "$archive")" .)
           {
             echo "paths<<EOF"
-            printf '%s\n' "$paths"
+            printf '%s\n' "$source_dir"
+            echo "EOF"
+            echo "release_paths<<EOF"
+            printf '%s\n' "$archive"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$paths" | xargs ls -lh
+          ls -lh "$source_dir" "$archive"
 
       - name: Upload package
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: ${{ steps.archive.outputs.paths }}
           if-no-files-found: error
 
-  msi:
-    name: whitevpn-desktop-windows-msi
-    needs: [plan, build]
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - artifact: whitevpn-desktop-windows-x64
-            arch: x64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Upload GitHub Release assets
+        uses: actions/upload-artifact@v6
         with:
-          fetch-depth: 0
-
-      - name: Sync latest changes from upstream repository
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN-Desktop.git || true
-          git fetch upstream --tags "${{ needs.plan.outputs.upstream_sha }}" || git fetch upstream --tags main || true
-          git merge "${{ needs.plan.outputs.upstream_sha }}" -m "chore: sync upstream repository" --allow-unrelated-histories || {
-            echo "Direct checkout due to divergence..."
-            git checkout -f "${{ needs.plan.outputs.upstream_sha }}" -- .
-          }
-
-      - name: Download the built application
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ matrix.artifact }}
-          path: downloaded
-
-      - name: Install WiX
-        shell: bash
-        run: |
-          set -euo pipefail
-          dotnet tool install --global wix --version 5.0.2
-          wix extension add -g WixToolset.UI.wixext/5.0.2
-          wix extension add -g WixToolset.Util.wixext/5.0.2
-
-      - name: Extract Windows application
-        shell: pwsh
-        run: |
-          $archives = @(Get-ChildItem -LiteralPath downloaded -Filter '*.zip' -File)
-          if ($archives.Count -ne 1) { throw "Expected exactly one Windows ZIP" }
-          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath desktop/build/bin -Force
-
-      - name: Build the MSI
-        shell: bash
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          MSI_ARCH: ${{ matrix.arch }}
-          ARTIFACT: ${{ matrix.artifact }}
-        run: |
-          set -euo pipefail
-          WINDOWS_ASSET_SUFFIX="${ARTIFACT#whitevpn-desktop-}" ./desktop/scripts/package-windows-msi.sh
-
-      - name: Upload the MSI
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: ${{ matrix.artifact }}-msi
-          path: desktop/build/releases/*.msi
-          if-no-files-found: error
-
-  verify:
-    name: Verify desktop packages
-    needs: [plan, build, msi]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: whitevpn-desktop-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Verify archive integrity and expected packages
-        working-directory: release-assets
-        shell: bash
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          prefix="WhiteVPN-Desktop-$VERSION"
-          for target in macos-amd64 windows-x64; do
-            unzip -tq "$prefix-$target.zip"
-          done
-          test -s "$prefix-windows-x64.msi"
-          for target in linux-amd64 linux-amd64-webkit40; do
-            tar -tzf "$prefix-$target.tar.gz" >/dev/null
-            dpkg-deb --info "$prefix-$target.deb" >/dev/null
-            test -s "$prefix-$target.rpm"
-          done
-          test -s "$prefix-linux-amd64.AppImage"
-          sha256sum -- * > SHA256SUMS.txt
-
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: whitevpn-desktop-checksums
-          path: release-assets/SHA256SUMS.txt
+          name: release-${{ matrix.artifact }}
+          path: ${{ steps.archive.outputs.release_paths }}
           if-no-files-found: error
 
   publish:
-    name: Publish desktop release
-    if: inputs.publish_release
-    needs: [plan, verify]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    name: Publish release assets
+    needs: build
+    # ubuntu-22.04 stopped being allocatable and the job failed in seconds without picking up a runner.
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: Download packages
+        uses: actions/download-artifact@v6
         with:
-          pattern: whitevpn-desktop-*
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
-      - name: Publish the verified assets
-        shell: bash
+      - name: List release assets
+        run: find release-assets -maxdepth 1 -type f -print | sort
+
+      - name: Generate package checksums
         working-directory: release-assets
+        run: |
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -exec sha256sum {} + | sort -k2 > SHA256SUMS.txt
+
+      - name: Resolve Release Meta and Upstream Notes
+        id: meta
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-          BASE_VERSION: ${{ needs.plan.outputs.version }}
-          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
         run: |
           set -euo pipefail
-          sha256sum --check SHA256SUMS.txt
-          BUILD_DATE="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
-          NOTES=$(cat <<EOF
-          ### Automated WhiteVPN Desktop Release
-          - **Upstream Source:** \`https://github.com/WhiteDNS/WhiteVPN-Desktop\`
-          - **Upstream Commit:** \`${UPSTREAM_SHA}\`
-          - **Base Version:** \`${BASE_VERSION}\`
-          - **Build Timestamp:** ${BUILD_DATE}
-          - **Binaries:** Windows x64 (ZIP + MSI), macOS amd64 (.app ZIP), and Linux amd64 (TAR.GZ, DEB, RPM, AppImage).
-          - **Checksums:** Included in \`SHA256SUMS.txt\`.
-          EOF
-          )
-          gh release create "$RELEASE_TAG" ./* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "WhiteVPN Desktop v${BASE_VERSION} (Build ${RELEASE_TAG})" \
-            --notes "$NOTES" \
-            --latest
+          raw_version="${{ inputs.version }}"
+
+          if [ -n "$raw_version" ]; then
+            if [[ "$raw_version" == desktop-v* ]]; then
+              tag="$raw_version"
+              ver="${raw_version#desktop-v}"
+            elif [[ "$raw_version" == v* ]]; then
+              tag="desktop-$raw_version"
+              ver="${raw_version#v}"
+            else
+              tag="desktop-v$raw_version"
+              ver="$raw_version"
+            fi
+          elif [[ "${GITHUB_REF:-}" == refs/tags/desktop-v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            ver="${tag#desktop-v}"
+          else
+            tag="$(gh release view -R WhiteDNS/WhiteDNS-Desktop --json tagName -q .tagName 2>/dev/null || true)"
+            if [ -n "$tag" ]; then
+              ver="${tag#desktop-v}"
+            else
+              first_file="$(find release-assets -name 'WhiteDNS-Desktop-*-windows-x64.zip' -print -quit)"
+              if [ -n "$first_file" ]; then
+                ver="$(basename "$first_file" | sed -E 's/WhiteDNS-Desktop-(.*)-windows-x64.zip/\1/')"
+                tag="desktop-v$ver"
+              else
+                ver="1.4.11"
+                tag="desktop-v1.4.11"
+              fi
+            fi
+          fi
+
+          title="WhiteDNS Desktop ${ver}"
+
+          is_prerelease="false"
+          if gh release view "$tag" -R WhiteDNS/WhiteDNS-Desktop >/dev/null 2>&1; then
+            is_prerelease="$(gh release view "$tag" -R WhiteDNS/WhiteDNS-Desktop --json isPrerelease -q .isPrerelease)"
+          fi
+
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            is_prerelease="true"
+          fi
+
+          # Fetch full official changelog from the upstream repository
+          gh release view "$tag" -R WhiteDNS/WhiteDNS-Desktop --json body -q .body > release_body.md 2>/dev/null || true
+          if [ ! -s release_body.md ]; then
+            echo "Release ${tag}" > release_body.md
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "title=${title}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: release_body.md
+          files: release-assets/*
+          draft: false
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
